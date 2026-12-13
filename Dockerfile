@@ -1,9 +1,13 @@
-FROM python:3.9-alpine
+FROM python:3.12-slim
 
+WORKDIR /app
 
-COPY ./ /ChatGPT-Line-Bot
-WORKDIR /ChatGPT-Line-Bot
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
 
-RUN pip3 install -r requirements.txt
+COPY main.py .
 
-CMD ["python3", "main.py"]
+ENV PORT=8080
+EXPOSE 8080
+
+CMD ["sh", "-c", "gunicorn --bind 0.0.0.0:${PORT:-8080} --workers 1 --threads 4 main:app"]
