@@ -1,196 +1,174 @@
-from dotenv import load_dotenv
-from flask import Flask, request, abort
-from linebot import (
-    LineBotApi, WebhookHandler
-)
-from linebot.exceptions import (
-    InvalidSignatureError
-)
-from linebot.models import (
-    MessageEvent, TextMessage, TextSendMessage, ImageSendMessage, AudioMessage
-)
+"""Personal LINE bot backed by the OpenAI API.
+
+Security notes:
+- OPENAI_API_KEY is read only from the environment. It is never accepted
+  through LINE, never stored by this app, and never logged.
+- Chat is fail-closed: until ALLOWED_LINE_USER_IDS is configured, only
+  /myid and /指令說明 work. Send /myid to the bot to learn your LINE user ID,
+  then set ALLOWED_LINE_USER_IDS in the deployment environment and restart.
+"""
+
+from __future__ import annotations
+
+import logging
 import os
-import uuid
+from collections import defaultdict, deque
 
-from src.models import OpenAIModel
-from src.memory import Memory
-from src.logger import logger
-from src.storage import Storage, FileStorage, MongoStorage
-from src.utils import get_role_and_content
-from src.service.youtube import Youtube, YoutubeTranscriptReader
-from src.service.website import Website, WebsiteReader
-from src.mongodb import mongodb
+from dotenv import load_dotenv
+from flask import Flask, abort, jsonify, request
+from linebot.v3 import WebhookHandler
+from linebot.v3.exceptions import InvalidSignatureError
+from linebot.v3.messaging import (
+    ApiClient,
+    Configuration,
+    MessagingApi,
+    ReplyMessageRequest,
+    TextMessage,
+)
+from linebot.v3.webhooks import MessageEvent, TextMessageContent
+from openai import OpenAI
 
-load_dotenv('.env')
+load_dotenv()
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
 
 app = Flask(__name__)
-line_bot_api = LineBotApi(os.getenv('LINE_CHANNEL_ACCESS_TOKEN'))
-handler = WebhookHandler(os.getenv('LINE_CHANNEL_SECRET'))
-storage = None
-youtube = Youtube(step=4)
-website = Website()
+
+LINE_CHANNEL_SECRET = os.getenv("LINE_CHANNEL_SECRET", "")
+LINE_CHANNEL_ACCESS_TOKEN = os.getenv("LINE_CHANNEL_ACCESS_TOKEN", "")
+OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
+SYSTEM_MESSAGE = os.getenv(
+    "SYSTEM_MESSAGE",
+    "你是一個友善、簡潔的個人助理，請用繁體中文回答。",
+)
+MAX_HISTORY_MESSAGES = int(os.getenv("MAX_HISTORY_MESSAGES", "12"))
+
+handler = WebhookHandler(LINE_CHANNEL_SECRET or "not-configured")
+
+# In-process memory only; it resets on restart/redeploy by design.
+_histories: dict[str, deque[dict[str, str]]] = defaultdict(
+    lambda: deque(maxlen=max(2, MAX_HISTORY_MESSAGES))
+)
+
+HELP_TEXT = (
+    "指令：\n"
+    "/myid — 顯示你的 LINE user ID（設定白名單用）\n"
+    "/清除 — 清除目前對話記憶\n"
+    "/指令說明 — 顯示這份說明\n"
+    "其他文字 — 直接和 ChatGPT 對話"
+)
 
 
-memory = Memory(system_message=os.getenv('SYSTEM_MESSAGE'), memory_message_count=2)
-model_management = {}
-api_keys = {}
+def parse_allowed_ids(raw: str | None) -> set[str]:
+    """Parse the comma-separated ALLOWED_LINE_USER_IDS value."""
+    if not raw:
+        return set()
+    return {part.strip() for part in raw.split(",") if part.strip()}
 
 
-@app.route("/callback", methods=['POST'])
+def allowed_user_ids() -> set[str]:
+    return parse_allowed_ids(os.getenv("ALLOWED_LINE_USER_IDS"))
+
+
+def is_allowed(user_id: str) -> bool:
+    return user_id in allowed_user_ids()
+
+
+def get_openai_reply(user_id: str, text: str) -> str:
+    """Call OpenAI with the user's recent history. Raises on failure."""
+    api_key = os.getenv("OPENAI_API_KEY")
+    if not api_key:
+        raise RuntimeError("OPENAI_API_KEY is not configured")
+
+    history = _histories[user_id]
+    messages = [{"role": "system", "content": SYSTEM_MESSAGE}]
+    messages.extend(history)
+    messages.append({"role": "user", "content": text})
+
+    client = OpenAI(api_key=api_key)
+    response = client.chat.completions.create(
+        model=OPENAI_MODEL,
+        messages=messages,
+    )
+    reply = (response.choices[0].message.content or "").strip()
+    if not reply:
+        raise RuntimeError("Empty response from OpenAI")
+
+    history.append({"role": "user", "content": text})
+    history.append({"role": "assistant", "content": reply})
+    return reply[:4500]  # LINE text messages are limited to 5000 characters.
+
+
+def handle_text(user_id: str, text: str) -> str:
+    """Return the reply text for one incoming LINE text message."""
+    text = (text or "").strip()
+
+    if text == "/myid":
+        return f"你的 LINE user ID 是：\n{user_id}"
+    if text in ("/指令說明", "/help"):
+        return HELP_TEXT
+
+    if not allowed_user_ids():
+        return (
+            "尚未設定白名單，聊天功能暫時停用。\n"
+            "請先傳 /myid 取得你的 LINE user ID，"
+            "再把 ALLOWED_LINE_USER_IDS 設到部署環境後重新啟動。"
+        )
+    if not is_allowed(user_id):
+        return "這個 bot 是個人專用，你的帳號不在白名單內。"
+
+    if text == "/清除":
+        _histories.pop(user_id, None)
+        return "歷史訊息清除成功。"
+    if not text:
+        return HELP_TEXT
+
+    try:
+        return get_openai_reply(user_id, text)
+    except Exception:
+        # Never leak exception details (they may contain config hints).
+        logger.exception("OpenAI request failed")
+        return "抱歉，現在無法取得回覆，請稍後再試。"
+
+
+def reply_to_line(reply_token: str, text: str) -> None:
+    if not LINE_CHANNEL_ACCESS_TOKEN:
+        logger.warning("LINE_CHANNEL_ACCESS_TOKEN is not configured; cannot reply")
+        return
+    configuration = Configuration(access_token=LINE_CHANNEL_ACCESS_TOKEN)
+    with ApiClient(configuration) as api_client:
+        messaging_api = MessagingApi(api_client)
+        messaging_api.reply_message(
+            ReplyMessageRequest(
+                reply_token=reply_token,
+                messages=[TextMessage(text=text)],
+            )
+        )
+
+
+@app.get("/")
+def health():
+    return jsonify(status="ok")
+
+
+@app.post("/callback")
 def callback():
-    signature = request.headers['X-Line-Signature']
+    signature = request.headers.get("X-Line-Signature", "")
     body = request.get_data(as_text=True)
-    app.logger.info("Request body: " + body)
     try:
         handler.handle(body, signature)
     except InvalidSignatureError:
-        print("Invalid signature. Please check your channel access token/channel secret.")
         abort(400)
-    return 'OK'
+    return "OK"
 
 
-@handler.add(MessageEvent, message=TextMessage)
-def handle_text_message(event):
-    user_id = event.source.user_id
-    text = event.message.text.strip()
-    logger.info(f'{user_id}: {text}')
-
-    try:
-        if text.startswith('/註冊'):
-            api_key = text[3:].strip()
-            model = OpenAIModel(api_key=api_key)
-            is_successful, _, _ = model.check_token_valid()
-            if not is_successful:
-                raise ValueError('Invalid API token')
-            model_management[user_id] = model
-            storage.save({
-                user_id: api_key
-            })
-            msg = TextSendMessage(text='Token 有效，註冊成功')
-
-        elif text.startswith('/指令說明'):
-            msg = TextSendMessage(text="指令：\n/註冊 + API Token\n👉 API Token 請先到 https://platform.openai.com/ 註冊登入後取得\n\n/系統訊息 + Prompt\n👉 Prompt 可以命令機器人扮演某個角色，例如：請你扮演擅長做總結的人\n\n/清除\n👉 當前每一次都會紀錄最後兩筆歷史紀錄，這個指令能夠清除歷史訊息\n\n/圖像 + Prompt\n👉 會調用 DALL∙E 2 Model，以文字生成圖像\n\n語音輸入\n👉 會調用 Whisper 模型，先將語音轉換成文字，再調用 ChatGPT 以文字回覆\n\n其他文字輸入\n👉 調用 ChatGPT 以文字回覆")
-
-        elif text.startswith('/系統訊息'):
-            memory.change_system_message(user_id, text[5:].strip())
-            msg = TextSendMessage(text='輸入成功')
-
-        elif text.startswith('/清除'):
-            memory.remove(user_id)
-            msg = TextSendMessage(text='歷史訊息清除成功')
-
-        elif text.startswith('/圖像'):
-            prompt = text[3:].strip()
-            memory.append(user_id, 'user', prompt)
-            is_successful, response, error_message = model_management[user_id].image_generations(prompt)
-            if not is_successful:
-                raise Exception(error_message)
-            url = response['data'][0]['url']
-            msg = ImageSendMessage(
-                original_content_url=url,
-                preview_image_url=url
-            )
-            memory.append(user_id, 'assistant', url)
-
-        else:
-            user_model = model_management[user_id]
-            memory.append(user_id, 'user', text)
-            url = website.get_url_from_text(text)
-            if url:
-                if youtube.retrieve_video_id(text):
-                    is_successful, chunks, error_message = youtube.get_transcript_chunks(youtube.retrieve_video_id(text))
-                    if not is_successful:
-                        raise Exception(error_message)
-                    youtube_transcript_reader = YoutubeTranscriptReader(user_model, os.getenv('OPENAI_MODEL_ENGINE'))
-                    is_successful, response, error_message = youtube_transcript_reader.summarize(chunks)
-                    if not is_successful:
-                        raise Exception(error_message)
-                    role, response = get_role_and_content(response)
-                    msg = TextSendMessage(text=response)
-                else:
-                    chunks = website.get_content_from_url(url)
-                    if len(chunks) == 0:
-                        raise Exception('無法撈取此網站文字')
-                    website_reader = WebsiteReader(user_model, os.getenv('OPENAI_MODEL_ENGINE'))
-                    is_successful, response, error_message = website_reader.summarize(chunks)
-                    if not is_successful:
-                        raise Exception(error_message)
-                    role, response = get_role_and_content(response)
-                    msg = TextSendMessage(text=response)
-            else:
-                is_successful, response, error_message = user_model.chat_completions(memory.get(user_id), os.getenv('OPENAI_MODEL_ENGINE'))
-                if not is_successful:
-                    raise Exception(error_message)
-                role, response = get_role_and_content(response)
-                msg = TextSendMessage(text=response)
-            memory.append(user_id, role, response)
-    except ValueError:
-        msg = TextSendMessage(text='Token 無效，請重新註冊，格式為 /註冊 sk-xxxxx')
-    except KeyError:
-        msg = TextSendMessage(text='請先註冊 Token，格式為 /註冊 sk-xxxxx')
-    except Exception as e:
-        memory.remove(user_id)
-        if str(e).startswith('Incorrect API key provided'):
-            msg = TextSendMessage(text='OpenAI API Token 有誤，請重新註冊。')
-        elif str(e).startswith('That model is currently overloaded with other requests.'):
-            msg = TextSendMessage(text='已超過負荷，請稍後再試')
-        else:
-            msg = TextSendMessage(text=str(e))
-    line_bot_api.reply_message(event.reply_token, msg)
-
-
-@handler.add(MessageEvent, message=AudioMessage)
-def handle_audio_message(event):
-    user_id = event.source.user_id
-    audio_content = line_bot_api.get_message_content(event.message.id)
-    input_audio_path = f'{str(uuid.uuid4())}.m4a'
-    with open(input_audio_path, 'wb') as fd:
-        for chunk in audio_content.iter_content():
-            fd.write(chunk)
-
-    try:
-        if not model_management.get(user_id):
-            raise ValueError('Invalid API token')
-        else:
-            is_successful, response, error_message = model_management[user_id].audio_transcriptions(input_audio_path, 'whisper-1')
-            if not is_successful:
-                raise Exception(error_message)
-            memory.append(user_id, 'user', response['text'])
-            is_successful, response, error_message = model_management[user_id].chat_completions(memory.get(user_id), 'gpt-3.5-turbo')
-            if not is_successful:
-                raise Exception(error_message)
-            role, response = get_role_and_content(response)
-            memory.append(user_id, role, response)
-            msg = TextSendMessage(text=response)
-    except ValueError:
-        msg = TextSendMessage(text='請先註冊你的 API Token，格式為 /註冊 [API TOKEN]')
-    except KeyError:
-        msg = TextSendMessage(text='請先註冊 Token，格式為 /註冊 sk-xxxxx')
-    except Exception as e:
-        memory.remove(user_id)
-        if str(e).startswith('Incorrect API key provided'):
-            msg = TextSendMessage(text='OpenAI API Token 有誤，請重新註冊。')
-        else:
-            msg = TextSendMessage(text=str(e))
-    os.remove(input_audio_path)
-    line_bot_api.reply_message(event.reply_token, msg)
-
-
-@app.route("/", methods=['GET'])
-def home():
-    return 'Hello World'
+@handler.add(MessageEvent, message=TextMessageContent)
+def handle_message(event: MessageEvent) -> None:
+    user_id = getattr(event.source, "user_id", "") or ""
+    reply = handle_text(user_id, event.message.text)
+    reply_to_line(event.reply_token, reply)
 
 
 if __name__ == "__main__":
-    if os.getenv('USE_MONGO'):
-        mongodb.connect_to_database()
-        storage = Storage(MongoStorage(mongodb.db))
-    else:
-        storage = Storage(FileStorage('db.json'))
-    try:
-        data = storage.load()
-        for user_id in data.keys():
-            model_management[user_id] = OpenAIModel(api_key=data[user_id])
-    except FileNotFoundError:
-        pass
-    app.run(host='0.0.0.0', port=8080)
+    app.run(host="0.0.0.0", port=int(os.getenv("PORT", "8080")))

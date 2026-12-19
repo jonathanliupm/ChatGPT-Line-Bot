@@ -1,101 +1,94 @@
-# ChatGPT Line Bot
+# ChatGPT LINE Bot（個人版）
 
-中文 | [English](README.en.md)
+一個個人專用的 LINE bot：你在 LINE 傳文字，它用你自己的 OpenAI API Key 呼叫 ChatGPT 模型並回覆。
 
-[![license](https://img.shields.io/pypi/l/ansicolortags.svg)](LICENSE) [![Release](https://img.shields.io/github/v/release/TheExplainthis/ChatGPT-Line-Bot)](https://github.com/TheExplainthis/ChatGPT-Line-Bot/releases/)
+> ⚠️ **正式使用前務必設定白名單 `ALLOWED_LINE_USER_IDS`。**
+> 未設定時聊天功能會停用（只剩 `/myid` 和 `/指令說明`），這是刻意的安全設計，避免陌生人加了你的 bot 之後用掉你的 OpenAI 額度。
 
+## 安全設計
 
-## 更新
-- 2023/03/23 更新總結 Youtube 影片內容、新聞文章（支援：聯合報、Yahoo 新聞、三立新聞網、中央通訊社、風傳媒、TVBS、自由時報、ETtoday、中時新聞網、Line 新聞、台視新聞網）
-- 2023/03/18 新增 Whipser 服務、用戶可以新增自己的 Token、新增指令（參考文件下方）
-- 2023/03/03 模型換成 chat completion: `gpt-3.5-turbo`
+- `OPENAI_API_KEY` 只從部署環境的環境變數讀取，**不要**透過 LINE 傳送、不要寫進程式碼、不要提交 `.env` 到 GitHub。
+- 已移除舊版的 `/註冊` token 流程，程式不會儲存任何 API Key。
+- 只有白名單內的 LINE user ID 可以聊天；其他人只會收到「不在白名單」的回覆。
+- 對話記憶只存在程式記憶體中（每人最近數則），重新部署或重啟後會清空。
 
-
-## 介紹
-在 Line 中去導入 ChatGPT Bot，只要在輸入框直接輸入文字，即可與 ChatGPT 開始互動，除了 ChatGPT 以外，也直接串上了 DALL·E 2 的模型，輸入 `/imagine + 文字`，就會回傳相對應的圖片，如下圖所示：
-
-![Demo](https://github.com/TheExplainthis/ChatGPT-Line-Bot/blob/main/demo/chatgpt-line-bot.gif)
-
-## 安裝步驟
-### Token 取得
-1. 取得 OpenAI 給的 API Token：
-    1. [OpenAI](https://beta.openai.com/) 平台中註冊/登入帳號
-    2. 右上方有一個頭像，點入後選擇 `View API keys`
-    3. 點選中間的 `Create new secret key` -> 生成後即為 `OPENAI_API` （稍晚會用到）
-    - 注意：每隻 API 有免費額度，也有其限制，詳情請看 [OpenAI Pricing](https://openai.com/api/pricing/)
-2. 取得 Line Token：
-    1. 登入 [Line Developer](https://developers.line.biz/zh-hant/)
-    2. 創建機器人：
-        1. 創建 `Provider` -> 按下 `Create`
-        2. 創建 `Channel` -> 選擇 `Create a Messaging API channel`
-        3. 輸入完必填的基本資料
-        4. 輸入完成後，在 `Basic Settings` 下方，有一個 `Channel Secret` -> 按下 `Issue`，生成後即為 `LINE_CHANNEL_SECRET` （稍晚會用到）
-        5. 在 `Messaging API` 下方，有一個 `Channel access token` -> 按下 `Issue`，生成後即為 `LINE_CHANNEL_ACCESS_TOKEN` （稍晚會用到）
-
-### 專案設置
-1. Fork Github 專案：
-    1. 註冊/登入 [GitHub](https://github.com/)
-    2. 進入 [ChatGPT-Line-Bot](https://github.com/TheExplainthis/ChatGPT-Line-Bot)
-    3. 點選 `Star` 支持開發者
-    4. 點選 `Fork` 複製全部的程式碼到自己的倉庫
-2. 部署（免費空間）：
-    1. 進入 [replit](https://replit.com/)
-    2. 點選 `Sign Up` 直接用 `Github` 帳號登入並授權 -> 按下 `Skip` 跳過初始化設定
-    3. 進入後中間主頁的部分點選 `Create` -> 跳出框，點選右上角 `Import from Github`
-    4. 若尚未加入 Github 倉庫，則點選連結 `Connect GitHub to import your private repos.` -> 勾選 `Only select repositories` -> 選擇 `ChatGPT-Line-Bot`
-    5. 回到第四步，此時 `Github URL` 可以選擇 `ChatGPT-Line-Bot` 專案 -> 點擊 `Import from Github`。
-
-### 專案執行
-1. 環境變數設定
-    1. 接續上一步 `Import` 完成後在 `Replit` 的專案管理頁面左下方 `Tools` 點擊 `Secrets`。
-    2. 右方按下 `Got it` 後，即可新增環境變數，需新增：
-        1. 欲選擇的模型：
-            - key: `OPENAI_MODEL_ENGINE`
-            - value: `gpt-3.5-turbo`  
-        2. ChatGPT 要讓助理扮演的角色詞（目前官方無釋出更多的使用方法，由玩家自行測試）
-            - key: `SYSTEM_MESSAGE`
-            - value: `You are a helpful assistant.`
-        3. Line Channel Secret:
-            - key: `LINE_CHANNEL_SECRET`
-            - value: `[由步驟一取得]`
-        4. Line Channel Access Token:
-            - key: `LINE_CHANNEL_ACCESS_TOKEN`
-            - value: `[由步驟一取得]`
-2. 開始執行
-    1. 點擊上方的 `Run`
-    2. 成功後右邊畫面會顯示 `Hello World`，並將畫面中上方的**網址複製**下來
-    3. 回到 Line Developer，在 `Messaging API` 下方的 `Webhook URL` 江上方網址貼過來，並加上 `/callback` 例如：`https://ChatGPT-Line-Bot.explainthis.repl.co/callback`
-    4. 打開下方的 `Use webhook`
-    5. 將下方 `Auto-reply messages` 關閉
-    - 注意：若一小時內沒有任何請求，則程式會中斷，因此需要下步驟
-3. CronJob 定時發送請求
-    1. 註冊/登入 [cron-job.org](https://cron-job.org/en/)
-    2. 進入後面板右上方選擇 `CREATE CRONJOB`
-    3. `Title` 輸入 `ChatGPT-Line-Bot`，網址輸入上一步驟的網址，例如：`https://ChatGPT-Line-Bot.explainthis.repl.co/`
-    4. 下方則每 `5 分鐘` 打一次
-    5. 按下 `CREATE`
-
-## 指令
-在文字輸入框中直接輸入文字，即可與 ChatGPT 開始對話，而其他指令如下：
+## 功能
 
 | 指令 | 說明 |
-| --- | ----- |
-| `/註冊` | 在輸入框輸入 `/註冊 ` + OpenAI API Token，就可以註冊 Token|
-| `/系統訊息` | 在輸入框輸入 `/系統訊息 ` + 可以設定希望 ChatGPT 扮演什麼角色|
-| `/清除` | 在輸入框輸入 `/清除 `，就可以清除歷史訊息|
-| `/圖像` | 在輸入框輸入 `/圖像` + 指令，就會調用 DALL·E 2 模型，即可生成圖像。|
-| 語音輸入 | 利用語音輸入，系統會自動將語音翻譯成文字，並且 ChatGPT 以文字回應| 
-| 其他文字輸入 | 直接輸入文字，則會進入一般的 ChatGPT 對話模式|
+| --- | --- |
+| 直接輸入文字 | 和 ChatGPT 對話（需在白名單內） |
+| `/myid` | 顯示你的 LINE user ID（設定白名單用） |
+| `/清除` | 清除目前對話記憶 |
+| `/指令說明` | 顯示指令說明 |
 
+舊版的 DALL·E 2 圖像、Whisper 語音、YouTube／網站摘要、MongoDB 相依已移除，個人版先專注把文字對話做穩。
 
-## 支持我們
-如果你喜歡這個專案，願意[支持我們](https://www.buymeacoffee.com/explainthis)，可以請我們喝一杯咖啡，這會成為我們繼續前進的動力！
+## 準備工作
 
-[<a href="https://www.buymeacoffee.com/explainthis" target="_blank"><img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" height="45px" width="162px" alt="Buy Me A Coffee"></a>](https://www.buymeacoffee.com/explainthis)
+### 1. LINE Developers channel
 
-## 相關專案
-- [gpt-ai-assistant](https://github.com/memochou1993/gpt-ai-assistant)
-- [ChatGPT-Discord-Bot](https://github.com/TheExplainthis/ChatGPT-Discord-Bot)
+1. 登入 [LINE Developers](https://developers.line.biz/zh-hant/)，建立 Provider。
+2. 建立 **Messaging API channel**。
+3. 在 **Basic settings** 取得 **Channel secret** → 之後設為 `LINE_CHANNEL_SECRET`。
+4. 在 **Messaging API** 分頁發行 **Channel access token** → 之後設為 `LINE_CHANNEL_ACCESS_TOKEN`。
+
+### 2. OpenAI API Key
+
+到 [OpenAI Platform](https://platform.openai.com/) 建立 API Key → 之後設為 `OPENAI_API_KEY`。
+
+注意：**ChatGPT 訂閱（Plus 等）和 OpenAI API 計費是分開的**。API 依用量另外扣款，請在 OpenAI Platform 設定付款方式，並建議設定每月用量上限。
+
+### 3. 環境變數
+
+| 變數 | 必填 | 說明 |
+| --- | --- | --- |
+| `LINE_CHANNEL_SECRET` | ✅ | LINE channel secret |
+| `LINE_CHANNEL_ACCESS_TOKEN` | ✅ | LINE channel access token |
+| `OPENAI_API_KEY` | ✅ | OpenAI API Key（只放環境變數） |
+| `ALLOWED_LINE_USER_IDS` | ✅ | 允許聊天的 LINE user ID，多個用逗號分隔 |
+| `OPENAI_MODEL` | | 模型名稱，預設 `gpt-4o-mini`，可依需求更換 |
+| `SYSTEM_MESSAGE` | | 助理角色設定，預設為繁體中文個人助理 |
+| `PORT` | | 監聽埠，預設 `8080`（多數平台會自動提供） |
+
+本機測試可複製 `.env.example` 為 `.env` 後填入；`.env` 不要提交到 GitHub。
+
+## 部署
+
+任何能常駐執行 Python／Docker、並提供公開 HTTPS 網址的平台都可以（例如 Render、Railway、Fly.io、Cloud Run 等）：
+
+1. 把這個 repo 連到部署平台，或用附的 `Dockerfile` 部署。
+2. 在平台設定上面所有環境變數（先把 `ALLOWED_LINE_USER_IDS` 留空也可以，見下一步）。
+3. 部署完成後，確認 `https://你的網域/` 回傳 `{"status":"ok"}`。
+4. 回到 LINE Developers → Messaging API：
+   - **Webhook URL** 設為 `https://你的網域/callback`
+   - 開啟 **Use webhook**
+   - 關閉 **Auto-reply messages**（避免官方自動回覆和 bot 回覆打架）
+
+### 設定白名單（必做）
+
+1. 用你的 LINE 加這個 bot 為好友，傳 `/myid`，它會回覆你的 LINE user ID。
+2. 把該 ID 設到部署平台的 `ALLOWED_LINE_USER_IDS`。
+3. 重新部署／重啟服務。
+4. 再傳一句話測試，應該就能正常對話了。
+
+## 本機測試
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+cp .env.example .env   # 填入你自己的值，不要提交
+python main.py         # 監聽 http://localhost:8080
+```
+
+跑測試（不需要真實 token）：
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+本機要接 LINE webhook 需要公開 HTTPS 網址，可用 ngrok 等隧道工具把 `https://.../callback` 填回 LINE Developers 測試。
 
 ## 授權
+
 [MIT](LICENSE)
